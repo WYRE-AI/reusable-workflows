@@ -514,10 +514,16 @@ jobs:
       digest: ${{ steps.resolve.outputs.digest }}
 
     steps:
-      - name: Checkout
+      # ROOT-CAUSE BUG FIXED (Docker image built from main, not the release
+      # tag): this checkout used `ref: main`. The image is tagged with the
+      # version the release job detected, but main can move between that
+      # detection and this checkout, so vX.Y.Z could ship a newer commit.
+      # Check out the release tag instead, the same output the mcpb and
+      # mcp-registry jobs already use.
+      - name: Checkout release tag
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10  # v6.0.3
         with:
-          ref: main
+          ref: refs/tags/${{ needs.release.outputs.tag_name }}
           fetch-depth: 0
 
       # Register binfmt handlers so buildx can build a foreign architecture on
@@ -715,7 +721,7 @@ jobs:
       - name: Checkout release tag
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10  # v6.0.3
         with:
-          ref: ${{ needs.release.outputs.tag_name }}
+          ref: refs/tags/${{ needs.release.outputs.tag_name }}
 
       # Auto-detection rather than a caller input: 25 repos regressed at once
       # and all of them already declare `pack:mcpb`. Gating on an input would
@@ -842,7 +848,7 @@ jobs:
       - name: Checkout (post-release HEAD)
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10  # v6.0.3
         with:
-          ref: ${{ needs.release.outputs.tag_name }}
+          ref: refs/tags/${{ needs.release.outputs.tag_name }}
 
       # SUPPLY-CHAIN FIX (fast-follow to the concurrency PR on this file;
       # reported by murph while investigating an unrelated stale task about
