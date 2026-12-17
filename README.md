@@ -23,6 +23,51 @@ Callers pin by SHA:
 uses: WYRE-AI/reusable-workflows/.github/workflows/mcp-server-release.yml@<sha>
 ```
 
+## Verifying the image
+
+Images pushed by the `docker` job of `mcp-server-release.yml` are signed with
+[cosign](https://docs.sigstore.dev/cosign/overview/) keyless signing (Sigstore,
+GitHub OIDC). There is no signing key to manage or leak: the signature is tied
+to the workflow identity that built the image. Signing is by image **digest**,
+never by tag, in a separate `sign` job that checks out no code. That job needs
+`id-token: write` and `packages: write` on the calling job, which callers
+already grant (see the example below), and it needs no secret.
+
+**cosign v3 or later is required.** Images are signed with cosign v3 (the
+pinned installer ships v3.0.6), which uses the new Sigstore bundle format by
+default. cosign v2 falls back to legacy verification and does not find the
+signature.
+
+To verify an image, resolve the tag to a digest, then verify the digest. Replace
+`<repo>` with the connector repo name, for example `axcient-mcp`:
+
+```bash
+IMAGE=ghcr.io/wyre-ai/<repo>
+DIGEST=$(docker buildx imagetools inspect "$IMAGE:latest" --format '{{json .Manifest.Digest}}' | tr -d '"')
+
+cosign verify "$IMAGE@$DIGEST" \
+  --certificate-identity-regexp '^https://github\.com/WYRE-AI/reusable-workflows/\.github/workflows/mcp-server-release\.yml@.+$' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-github-workflow-repository WYRE-AI/<repo>
+```
+
+- The certificate identity is this reusable workflow file. The `@.+` part
+  matches whatever ref the calling repo pinned.
+- `--certificate-github-workflow-repository` binds the signature to the
+  calling repo, so an image signed from a different repo is rejected.
+- Deploy by the `@sha256:...` digest, not a tag. Each release's job summary
+  prints the digest and this command with the values filled in.
+- Only images released after the calling repo bumps its pin to a version of this
+  workflow that includes the `sign` job are signed. Older tags have no signature.
+- Signing adds no SBOM or provenance attestation. The `docker` job sets
+  `provenance: false` on purpose (see the comment on that step).
+- A signature is recorded in the public Sigstore transparency log (Rekor), as for
+  any keyless signature.
+- Private calling repos skip signing by default, because the Rekor entry would
+  publish the repo identity. The run's job summary says so. Set the
+  `sign-private: true` input on the caller to sign anyway.
+- MCP Registry publication waits for the `sign` job to succeed.
+
 ## Least privilege on pull_request
 
 `mcp-server-release.yml` runs `verify` (build, lint, test) on every event and
