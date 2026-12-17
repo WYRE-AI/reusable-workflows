@@ -135,13 +135,16 @@ name: MCP Server Release (reusable)
 #                  contents: read + packages: read only.
 #   release      ← push-to-main only, AND needs: [verify].
 #   docker       ← push AND release.outputs.released == 'true'
-#   sign         ← push AND docker succeeded. Signs the image DIGEST that the
+#   sign         ← push AND docker succeeded AND (caller repo is public OR
+#                  inputs.sign-private). Signs the image DIGEST that the
 #                  docker job resolved, with cosign keyless (Sigstore OIDC).
 #                  Holds id-token: write + packages: write and checks out no
 #                  code, so the docker job (which builds repo code) never
 #                  holds an OIDC token. Failure is deploy-blocking from the
 #                  caller's side, same as mcpb (see the note above that job).
-#   mcpb         ← same gate, in its own job needing only `release`, so a pack
+#                  Private callers without sign-private get a job-summary
+#                  note from sign-skipped instead (no permissions).
+#   mcpb         ← same gate as docker, in its own job needing only `release`, so a pack
 #                  failure does not stop docker/mcp-registry/security from
 #                  running here. NOTE: that is workflow-internal only. Callers
 #                  invoke this file as ONE job, so any failure here fails the
@@ -150,8 +153,9 @@ name: MCP Server Release (reusable)
 #                  caller's side — see the note above the mcpb job.
 #   mcp-registry ← always() ensures its `if:` is evaluated even when docker
 #                  was skipped; then guards on push AND released == 'true' AND
-#                  docker result == 'success'.
-#   security     ← same gating as mcp-registry: scans the exact image tag the
+#                  docker result == 'success' AND sign result == 'success',
+#                  so a listing never points at an unsigned/unverified image.
+#   security     ← same gating as mcp-registry minus the sign requirement: scans the exact image tag the
 #                  docker job just pushed and uploads SARIF to code scanning.
 
 on:
@@ -188,6 +192,15 @@ on:
         required: false
         type: string
         default: ''
+      sign-private:
+        description: >
+          Sign the image even when the calling repo is private. Keyless
+          signing writes the repo identity (name, workflow, commit) to the
+          public Sigstore transparency log (Rekor), so private callers skip
+          signing unless this is true. Public callers always sign.
+        required: false
+        type: boolean
+        default: false
     outputs:
       version:
         description: 'Released semver (no "v" prefix). Empty string when no release was cut.'
@@ -718,7 +731,13 @@ jobs:
     name: Sign Docker Image (cosign keyless)
     runs-on: ubuntu-latest
     needs: [docker]
-    if: github.event_name == 'push' && needs.docker.result == 'success'
+    # Private-caller guard, same expression the mcp-registry job uses. Keyless
+    # signing logs the repo identity in the public Rekor log, so a private
+    # caller signs only when it opts in with sign-private: true.
+    if: >
+      github.event_name == 'push' &&
+      needs.docker.result == 'success' &&
+      (github.event.repository.private != true || inputs.sign-private)
     permissions:
       packages: write   # push the signature artifact to GHCR next to the image
       id-token: write   # Sigstore Fulcio keyless certificate via GitHub OIDC
@@ -774,12 +793,35 @@ jobs:
             printf '**Image:** `%s`\n' "$IMAGE_NAME"
             printf '**Digest:** `%s`\n\n' "$DIGEST"
             printf '### Verify\n\n'
+            printf 'Requires cosign v3 or later: images are signed with cosign v3 (new bundle\n'
+            printf 'format), and cosign v2 verification does not find the signature.\n\n'
             printf '```bash\n'
             printf 'cosign verify %s@%s \\\n' "$IMAGE_NAME" "$DIGEST"
             printf "  --certificate-identity-regexp '^https://github\\\\.com/WYRE-AI/reusable-workflows/\\\\.github/workflows/mcp-server-release\\\\.yml@.+$' \\\\\n"
             printf '  --certificate-oidc-issuer https://token.actions.githubusercontent.com \\\n'
             printf '  --certificate-github-workflow-repository %s\n' "$REPO"
             printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  sign-skipped:
+    name: Sign Docker Image (skipped, private repo)
+    runs-on: ubuntu-latest
+    needs: [docker]
+    if: >
+      github.event_name == 'push' &&
+      needs.docker.result == 'success' &&
+      github.event.repository.private == true &&
+      !inputs.sign-private
+    permissions: {}
+    steps:
+      - name: Note skipped signing in job summary
+        run: |
+          # shellcheck disable=SC2016  # backticks in the markdown are literal
+          {
+            printf '## Image NOT signed\n\n'
+            printf 'This repo is private, so cosign keyless signing was skipped: it would publish\n'
+            printf 'the repo identity to the public Sigstore transparency log. Set\n'
+            printf '`sign-private: true` on the caller to sign anyway.\n'
           } >> "$GITHUB_STEP_SUMMARY"
 
   # ────────────────────────────────────────────────────────────────────────────
@@ -921,12 +963,14 @@ jobs:
   mcp-registry:
     name: Publish to MCP Registry
     runs-on: ubuntu-latest
-    needs: [release, docker]
-    # Private repos are never published to the public MCP Registry.
+    needs: [release, docker, sign]
+    # Private repos are never published to the public MCP Registry. Waits for
+    # the sign job so a listing never points at an unsigned image.
     if: >
       always() &&
       needs.release.outputs.released == 'true' &&
       needs.docker.result == 'success' &&
+      needs.sign.result == 'success' &&
       github.event.repository.private != true &&
       github.event_name == 'push'
     permissions:

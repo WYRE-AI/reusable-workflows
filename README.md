@@ -33,6 +33,11 @@ never by tag, in a separate `sign` job that checks out no code. That job needs
 `id-token: write` and `packages: write` on the calling job, which callers
 already grant (see the example below), and it needs no secret.
 
+**cosign v3 or later is required.** Images are signed with cosign v3 (the
+pinned installer ships v3.0.6), which uses the new Sigstore bundle format by
+default. cosign v2 falls back to legacy verification and does not find the
+signature.
+
 To verify an image, resolve the tag to a digest, then verify the digest. Replace
 `<repo>` with the connector repo name, for example `axcient-mcp`:
 
@@ -58,6 +63,10 @@ cosign verify "$IMAGE@$DIGEST" \
   `provenance: false` on purpose (see the comment on that step).
 - A signature is recorded in the public Sigstore transparency log (Rekor), as for
   any keyless signature.
+- Private calling repos skip signing by default, because the Rekor entry would
+  publish the repo identity. The run's job summary says so. Set the
+  `sign-private: true` input on the caller to sign anyway.
+- MCP Registry publication waits for the `sign` job to succeed.
 
 ## Least privilege on pull_request
 
