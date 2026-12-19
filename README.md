@@ -81,9 +81,10 @@ Notes for the caller change:
   `verify / Build, Lint, Test`. Update any branch protection or ruleset that
   requires the old name, or PRs will wait for a check that never reports.
   **Order matters:** the repin PR itself reports only the new name, so it cannot
-  merge while branch protection still requires the old one. Drop the old
-  required check from branch protection before merging the caller change, then
-  add `verify / Build, Lint, Test`. As of 2026-11-11 four repos require the old
+  merge while branch protection or an effective ruleset still requires the old
+  one. Remove the old required check from branch protection and from any
+  effective ruleset that requires it before merging the caller change, then add
+  `verify / Build, Lint, Test`. As of 2026-11-11 four repos require the old
   name: `syncro-mcp`, `ninjaone-mcp`, `nutanix-mcp` and `axcient-mcp`.
 - Any `deploy` job that has `needs: release` keeps working: it only matters on
   push, where `release` still runs.
