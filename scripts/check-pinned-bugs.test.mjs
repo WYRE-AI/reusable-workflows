@@ -127,3 +127,28 @@ test('a dynamic title is never pinned, even if it contains an issue ID', () => {
   }
   assert.equal(findExpectedFails("it.fails('WYREAI-1: bug', () => {})")[0].pinned, true);
 });
+
+test('a member call named if/while/for is not a control-flow condition', () => {
+  for (const src of [
+    "const ratio = counts.if(flag) / 2; it.fails('plain', () => {}); const re = /x/;",
+    "const ratio = counts?.if(flag) / 2; it.fails('plain', () => {}); const re = /x/;",
+    "const ratio = counts.while(flag) / 2; test.fails('plain', () => {}); const re = /x/;",
+  ]) {
+    const r = findExpectedFails(src);
+    assert.equal(r.length, 1, src);
+    assert.equal(r[0].pinned, false, src);
+  }
+  // Real control-flow conditions still allow a regex right after them.
+  assert.deepEqual(findExpectedFails("if (enabled) /it.fails('plain')/.test(text);"), []);
+});
+
+test('a template literal title with interpolation is not statically pinned', () => {
+  const bt = String.fromCharCode(96);
+  const dynamic = 'it.fails(' + bt + 'case ' + '$' + '{ids.WYREAI - 1}' + bt + ', () => {});';
+  const r = findExpectedFails(dynamic);
+  assert.equal(r.length, 1);
+  assert.equal(r[0].title, null);
+  assert.equal(r[0].pinned, false);
+  const staticTpl = 'it.fails(' + bt + 'WYREAI-8 static template' + bt + ', () => {});';
+  assert.equal(findExpectedFails(staticTpl)[0].pinned, true);
+});

@@ -133,6 +133,8 @@ jobs:
           INPUT_BASE_REF: ${{ inputs.base-ref }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          # Only used for a last-resort fetch; passed via env and never written to git config.
+          GH_TOKEN: ${{ github.token }}
         run: |
           if [ -n "$INPUT_BASE_REF" ]; then
             ref="$INPUT_BASE_REF"
@@ -141,19 +143,31 @@ jobs:
           else
             ref="origin/$DEFAULT_BRANCH"
           fi
-          # Direct resolution first (full SHAs, and refs already fetched by checkout).
-          if ! sha=$(git rev-parse --verify --quiet "$ref^{commit}"); then
-            # A branch such as refs/heads/release lands in refs/remotes/origin/release,
-            # so resolve what was fetched via FETCH_HEAD. Never fall back to another
-            # ref: comparing against the wrong base would give a wrong verdict.
-            if ! git fetch --no-tags origin "$ref"; then
-              echo "::error::cannot resolve base ref '$ref' (fetch failed)"
-              exit 1
+          # 1. Direct resolution (full SHAs, and refs already present locally).
+          sha=$(git rev-parse --verify --quiet "$ref^{commit}" || true)
+          # 2. A branch such as main, origin/main or refs/heads/main is stored by
+          #    checkout as refs/remotes/origin/<name>. Look there before any fetch:
+          #    checkout uses persist-credentials: false, so an unauthenticated fetch
+          #    fails on private repositories.
+          if [ -z "$sha" ]; then
+            branch="${ref#refs/heads/}"
+            branch="${branch#refs/remotes/origin/}"
+            branch="${branch#origin/}"
+            sha=$(git rev-parse --verify --quiet "refs/remotes/origin/${branch}^{commit}" || true)
+          fi
+          # 3. Last resort: an authenticated fetch, resolved through FETCH_HEAD.
+          #    Never fall back to another ref: comparing against the wrong base
+          #    would give a wrong verdict.
+          if [ -z "$sha" ]; then
+            auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+            if git -c http.extraheader="AUTHORIZATION: basic $auth" fetch --no-tags origin "$ref"; then
+              sha=$(git rev-parse --verify --quiet 'FETCH_HEAD^{commit}' || true)
             fi
-            if ! sha=$(git rev-parse --verify --quiet 'FETCH_HEAD^{commit}'); then
-              echo "::error::cannot resolve base ref '$ref' (fetched, but FETCH_HEAD is not a commit)"
-              exit 1
-            fi
+            unset auth
+          fi
+          if [ -z "$sha" ]; then
+            echo "::error::cannot resolve base ref '$ref'"
+            exit 1
           fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "Base commit: $sha (from $ref)"

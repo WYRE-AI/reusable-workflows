@@ -88,7 +88,11 @@ export function tokenize(src) {
         if (depth === 0) {
           if (t.value !== '(') return false;
           const before = toks[k - 1];
-          return !!before && before.type === 'id' && /^(if|while|for|with)$/.test(before.value);
+          if (!(before && before.type === 'id' && /^(if|while|for|with)$/.test(before.value))) return false;
+          // A member call such as counts.if(flag) or counts?.if(flag) is not control flow.
+          const dot = toks[k - 2];
+          if (dot && dot.type === 'punct' && dot.value === '.') return false;
+          return true;
         }
       }
     }
@@ -269,7 +273,10 @@ export function findExpectedFails(src) {
     const first = toks[p + 1];
     const after = toks[p + 2];
     if (first && (first.type === 'string' || first.type === 'template') && (isPunct(after, ',') || isPunct(after, ')'))) {
-      title = first.value;
+      // A template literal with interpolation is computed at runtime; an issue ID
+      // inside the expression may not appear in the rendered title.
+      const interpolated = first.type === 'template' && first.value.includes('$' + '{');
+      if (!interpolated) title = first.value;
     }
     const issues = title ? (title.match(new RegExp(ISSUE_RE.source, 'gi')) || []).map((s) => s.replace(/^[^W#]+/i, '')) : [];
     found.push({
