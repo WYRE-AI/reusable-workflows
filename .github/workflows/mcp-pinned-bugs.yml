@@ -48,12 +48,13 @@ permissions:
 
 concurrency:
   group: mcp-pinned-bugs-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   pinned-bugs:
     name: Pinned bug tests
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
 

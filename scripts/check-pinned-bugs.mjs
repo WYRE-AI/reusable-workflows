@@ -30,6 +30,7 @@ export const ISSUE_RE = /\bWYREAI-\d+\b|(?:^|[^\w&])#\d+\b/i;
 const TEST_FILE_RE = /\.(test|spec)\.(js|mjs|cjs|ts|mts|cts|jsx|tsx)$/;
 const SKIP_DIRS = new Set(['node_modules', 'dist', 'build', 'coverage', '.git', '.reusable-workflows']);
 // Modifiers that can sit between the callee and '.fails' or after it.
+const TEST_ROOTS = new Set(['it', 'test', 'describe']);
 const MODIFIERS = new Set(['concurrent', 'sequential', 'skip', 'only', 'todo', 'shuffle']);
 
 export function parseArgs(argv) {
@@ -75,10 +76,32 @@ export function tokenize(src) {
   let i = 0;
   let line = 1;
   const n = src.length;
+  // True when the ')' at idx closes the condition of if/while/for/with.
+  const closesControlFlowCondition = (idx) => {
+    let depth = 0;
+    for (let k = idx; k >= 0; k--) {
+      const t = toks[k];
+      if (t.type !== 'punct') continue;
+      if (t.value === ')' || t.value === ']' || t.value === '}') depth++;
+      else if (t.value === '(' || t.value === '[' || t.value === '{') {
+        depth--;
+        if (depth === 0) {
+          if (t.value !== '(') return false;
+          const before = toks[k - 1];
+          return !!before && before.type === 'id' && /^(if|while|for|with)$/.test(before.value);
+        }
+      }
+    }
+    return false;
+  };
   const regexAllowed = () => {
     const p = toks[toks.length - 1];
     if (!p) return true;
-    if (p.type === 'punct') return !/^(\)|\]|\})$/.test(p.value);
+    if (p.type === 'punct') {
+      // After ')' a '/' is division, except when ')' closes an if/while/for/with condition.
+      if (p.value === ')') return closesControlFlowCondition(toks.length - 1);
+      return !/^(\)|\]|\})$/.test(p.value);
+    }
     if (p.type === 'id') return /^(return|typeof|instanceof|in|of|new|delete|void|throw|case|do|else|yield|await)$/.test(p.value);
     return false;
   };
@@ -204,6 +227,13 @@ export function findExpectedFails(src) {
       if (!MODIFIERS.has(toks[b].value)) callee = toks[b].value;
       if (!(b >= 1 && isPunct(toks[b - 1], '.'))) break;
     }
+    // Leftmost identifier of the chain, and whether it is itself a property (x.it.fails).
+    let left = k - 1;
+    while (left >= 2 && isPunct(toks[left - 1], '.') && isId(toks[left - 2])) left -= 2;
+    const root = {
+      name: isId(toks[left]) ? toks[left].value : '',
+      isProperty: left >= 2 && (isPunct(toks[left - 1], '.') || isPunct(toks[left - 1], '?.')),
+    };
 
     // Walk forward over modifiers: .fails.each(...)(...) or .fails.each tagged template.
     let p = k + 2;
@@ -227,15 +257,19 @@ export function findExpectedFails(src) {
     }
     if (!isPunct(toks[p], '(')) continue; // e.g. a property named fails, not a call
 
+    // Only it/test/describe (with modifier chains) define expected-fail tests.
+    // Reject helpers such as validator.fails(...) and properties such as obj.it.fails(...).
+    if (!TEST_ROOTS.has(root.name) || root.isProperty) continue;
+
     // Title: first string/template literal among the top-level arguments.
-    const end = matchParen(toks, p);
+    // Title: the first argument must itself be a single string/template literal.
+    // A dynamic expression (ternary, concatenation, call, identifier) is not a
+    // statically known title, even if it contains a literal that cites an issue.
     let title = null;
-    let depth = 0;
-    for (let q = p; q >= 0 && q < (end < 0 ? toks.length : end); q++) {
-      const t = toks[q];
-      if (isPunct(t, '(') || isPunct(t, '[') || isPunct(t, '{')) { depth++; continue; }
-      if (isPunct(t, ')') || isPunct(t, ']') || isPunct(t, '}')) { depth--; continue; }
-      if (depth === 1 && (t.type === 'string' || t.type === 'template')) { title = t.value; break; }
+    const first = toks[p + 1];
+    const after = toks[p + 2];
+    if (first && (first.type === 'string' || first.type === 'template') && (isPunct(after, ',') || isPunct(after, ')'))) {
+      title = first.value;
     }
     const issues = title ? (title.match(new RegExp(ISSUE_RE.source, 'gi')) || []).map((s) => s.replace(/^[^W#]+/i, '')) : [];
     found.push({

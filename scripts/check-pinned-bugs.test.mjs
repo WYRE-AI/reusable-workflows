@@ -91,3 +91,39 @@ test('main exits 0 when all expected-fail tests are pinned or none exist', () =>
   assert.equal(main(['--root', empty, '--summary', '']), 0);
   assert.equal(main(['--nope']), 1);
 });
+
+test('regex literal after a control-flow condition is not scanned as code', () => {
+  assert.deepEqual(findExpectedFails("if (enabled) /it.fails('plain')/.test(text);"), []);
+  assert.deepEqual(findExpectedFails("while (more()) /test.fails('plain')/.test(text);"), []);
+  assert.deepEqual(findExpectedFails("for (const x of xs) /describe.fails('plain')/.test(x);"), []);
+  // Division after a call is still division, and later code is still scanned.
+  assert.deepEqual(titles("const half = total() / 2; it.fails('WYREAI-1 after division', () => {});"), [
+    ['it.fails', 'WYREAI-1 after division', true],
+  ]);
+});
+
+test('only it/test/describe expected-fail calls are checked', () => {
+  assert.deepEqual(findExpectedFails("validator.fails('invalid');"), []);
+  assert.deepEqual(findExpectedFails("obj.it.fails('not a test');"), []);
+  assert.deepEqual(findExpectedFails("helpers.test.fails('not a test');"), []);
+  assert.deepEqual(titles("it.concurrent.fails('WYREAI-7 c', () => {}); test.fails.each([1])('WYREAI-8 %i', () => {});"), [
+    ['it.fails', 'WYREAI-7 c', true],
+    ['test.fails.each', 'WYREAI-8 %i', true],
+  ]);
+});
+
+test('a dynamic title is never pinned, even if it contains an issue ID', () => {
+  for (const src of [
+    "it.fails(false ? 'WYREAI-1' : 'plain', () => {});",
+    "it.fails('WYREAI-1' + suffix, () => {});",
+    "it.fails(titleFor('WYREAI-1'), () => {});",
+    "it.fails(dynamicTitle, () => {});",
+    "it.fails.each([1])(cond ? 'WYREAI-2' : 'plain', () => {});",
+  ]) {
+    const r = findExpectedFails(src);
+    assert.equal(r.length, 1, src);
+    assert.equal(r[0].title, null, src);
+    assert.equal(r[0].pinned, false, src);
+  }
+  assert.equal(findExpectedFails("it.fails('WYREAI-1: bug', () => {})")[0].pinned, true);
+});

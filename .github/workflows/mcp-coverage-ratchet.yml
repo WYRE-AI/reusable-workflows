@@ -69,12 +69,13 @@ permissions:
 
 concurrency:
   group: mcp-coverage-ratchet-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   coverage-ratchet:
     name: Coverage ratchet
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
       packages: read   # npm ci of @wyre-technology/* / @wyre-ai/* SDKs from GitHub Packages
@@ -140,9 +141,19 @@ jobs:
           else
             ref="origin/$DEFAULT_BRANCH"
           fi
+          # Direct resolution first (full SHAs, and refs already fetched by checkout).
           if ! sha=$(git rev-parse --verify --quiet "$ref^{commit}"); then
-            git fetch --no-tags origin "$ref" || git fetch --no-tags origin "$DEFAULT_BRANCH"
-            sha=$(git rev-parse --verify "$ref^{commit}" 2>/dev/null || git rev-parse --verify "origin/$DEFAULT_BRANCH^{commit}")
+            # A branch such as refs/heads/release lands in refs/remotes/origin/release,
+            # so resolve what was fetched via FETCH_HEAD. Never fall back to another
+            # ref: comparing against the wrong base would give a wrong verdict.
+            if ! git fetch --no-tags origin "$ref"; then
+              echo "::error::cannot resolve base ref '$ref' (fetch failed)"
+              exit 1
+            fi
+            if ! sha=$(git rev-parse --verify --quiet 'FETCH_HEAD^{commit}'); then
+              echo "::error::cannot resolve base ref '$ref' (fetched, but FETCH_HEAD is not a commit)"
+              exit 1
+            fi
           fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "Base commit: $sha (from $ref)"
@@ -189,6 +200,9 @@ jobs:
               echo "::warning::baseline-file $BASELINE_FILE is not on the base commit $BASE_SHA"
             fi
           else
+            # Drop a summary tracked by the base commit, so a failed install or
+            # coverage run cannot pass the stale file off as newly measured.
+            rm -f "$SUMMARY_PATH"
             set +e
             npm ci --ignore-scripts && bash -eo pipefail -c "$COVERAGE_COMMAND"
             rc=$?
