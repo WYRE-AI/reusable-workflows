@@ -16,6 +16,10 @@ health files, the activity notifier, docs) stays in `WYRE-AI/.github`.
   OIDC, by immutable image digest.
 - `.github/workflows/mcp-server-verify.yml` — build, lint, test only, with
   read-only permissions. For callers' `pull_request` runs (see below).
+- `.github/workflows/mcp-coverage-ratchet.yml` — fails a PR when Vitest
+  coverage drops below the base commit (see below).
+- `.github/workflows/mcp-pinned-bugs.yml` — fails when an expected-fail
+  (`.fails`) bug test does not cite a tracking issue (see below).
 
 Callers pin by SHA:
 
@@ -135,3 +139,126 @@ Notes for the caller change:
 Provenance: copied verbatim from `WYRE-AI/.github` at
 `8c2360058e882a8afacfc4cebf840135789ef406` (itself adapted 2026-08-24 from the
 public `wyre-technology/.github` during the org migration).
+
+## Coverage ratchet and pinned expected-fail bug tests
+
+Two reusable pull-request checks for the `*-mcp` fleet, from the software
+factory upgrades Aaron approved (Leeroy transcript `t1791u`, Dec 21 2026).
+
+### Coverage ratchet: `mcp-coverage-ratchet.yml`
+
+Fails a PR when Vitest coverage on **lines, statements, functions or
+branches** drops below the same metric on the PR's base commit.
+
+- The PR side is measured on the PR head commit
+  (`github.event.pull_request.head.sha`).
+- The baseline is measured on the base commit
+  (`github.event.pull_request.base.sha`) in a separate `git worktree`, with its
+  own `npm ci` and the same coverage command. Alternatively set `baseline-file` to a
+  committed `coverage-summary.json`; it is read from the **base** commit, so a PR
+  cannot lower its own baseline.
+- A metric fails when `PR < base - tolerance`. `tolerance` is in percentage points
+  and defaults to `0`.
+- If the base produces no coverage summary (for example the base predates
+  coverage), the check passes with a "no baseline" note.
+- The job summary gets a Markdown table of base, PR, delta and result per
+  metric.
+- The comparison lives in `scripts/coverage-ratchet.mjs` (pure Node, no
+  dependencies). The workflow checks this repository out at
+  `job.workflow_sha` to get it, so the script always matches the pinned version.
+
+The caller needs `@vitest/coverage-v8` (or another Vitest coverage provider) in
+`devDependencies`, at the same major version as its `vitest`. If the coverage
+command does not write `coverage/coverage-summary.json` on the PR head, the
+check fails.
+
+| Input | Default | Purpose |
+| --- | --- | --- |
+| `node-version` | `'22'` | Node.js version |
+| `coverage-command` | `npx --no-install vitest run --coverage.enabled --coverage.reporter=json-summary` | Runs tests with coverage |
+| `summary-path` | `coverage/coverage-summary.json` | json-summary report path |
+| `tolerance` | `'0'` | Allowed drop per metric, in percentage points |
+| `baseline-file` | `''` | Committed baseline summary, read from the base commit |
+| `base-ref` | `''` | Base commit; empty = PR base sha, else default branch |
+| `working-directory` | `'.'` | Package directory |
+
+### Pinned expected-fail bug tests: `mcp-pinned-bugs.yml`
+
+Encode a known bug as a Vitest expected-fail test whose title cites the
+tracking issue:
+
+```ts
+it.fails('WYREAI-1234: list returns duplicate devices', async () => {
+  const devices = await client.listDevices();
+  expect(new Set(devices.map((d) => d.id)).size).toBe(devices.length);
+});
+```
+
+- While the bug exists, the test body fails, so the expected-fail test
+  passes and the normal test job stays green.
+- The moment a fix lands, the body passes and Vitest fails the run with
+  `Expect test to fail`. That is the signal to remove `.fails` and close the issue.
+- `scripts/check-pinned-bugs.mjs` scans `*.test.*` / `*.spec.*` files for
+  `it.fails`, `test.fails` and `describe.fails` (including `.each` and modifiers such
+  as `.concurrent`). Comments, strings and regex literals are ignored. Every
+  expected-fail test must cite `WYREAI-<number>` or `#<number>` in its title;
+  otherwise the check fails with a file/line annotation. The job summary lists
+  every active pinned bug.
+- This check does not run the tests. The unexpected-pass failure comes from
+  the repo's normal test job, so keep running `npm test` there.
+
+| Input | Default | Purpose |
+| --- | --- | --- |
+| `node-version` | `'22'` | Node.js version for the checker |
+| `paths` | `''` | Space-separated files or directories to scan; empty = whole repo |
+
+### Caller snippet for `*-mcp` repos
+
+Add to the repo's `.github/workflows/ci.yml` (or `release.yml` pull_request
+path). Replace `<sha>` with the full 40-character commit SHA of this repository
+that you are pinning; do not pin to a branch or tag.
+
+```yaml
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+jobs:
+  coverage-ratchet:
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+      packages: read
+    uses: WYRE-AI/reusable-workflows/.github/workflows/mcp-coverage-ratchet.yml@<sha>
+
+  pinned-bugs:
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+    uses: WYRE-AI/reusable-workflows/.github/workflows/mcp-pinned-bugs.yml@<sha>
+```
+
+Both workflows declare only read permissions, so a pull_request caller job
+can call them with read-only permissions and no `secrets:`.
+
+### SHA pinning
+
+Every third-party action in these workflows is pinned to a full commit SHA
+with the version in a comment, the same as the other workflows here. Callers
+should pin these reusable workflows by full commit SHA too. To find the SHA
+for a commit:
+
+```bash
+gh api repos/WYRE-AI/reusable-workflows/commits/main --jq .sha
+```
+
+### Self-tests
+
+```bash
+node --test scripts/*.test.mjs
+```
+
+`.github/workflows/ci.yml` runs these unit tests and calls both reusable
+workflows against the fixtures in `test/fixtures/`.
