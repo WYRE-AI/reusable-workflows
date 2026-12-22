@@ -33,6 +33,13 @@ on:
         type: string
         default: '22'
 
+# PR-scoped concurrency: a newer push to the same PR cancels the older
+# in-progress verify run. Non-pull_request calls (if any caller uses this on
+# push) are never cancelled. github.workflow is the caller's workflow name.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   verify:
     name: Build, Lint, Test
