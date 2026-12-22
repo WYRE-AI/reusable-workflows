@@ -1,0 +1,304 @@
+#!/usr/bin/env node
+// Pinned expected-fail ("xfail") bug tests.
+//
+// A known bug is encoded as a Vitest expected-fail test whose title cites the
+// tracking issue:
+//
+//   it.fails('WYREAI-1234: list returns duplicates', async () => { ... });
+//
+// Vitest fails the run with "Expect test to fail" the moment the body starts
+// passing, so the pinned test tells you when the bug is fixed. This script
+// adds the other half: every '.fails(' test must cite a tracking issue
+// (WYREAI-<number> or #<number>), otherwise CI fails. It also prints a table
+// of all active pinned bugs.
+//
+// Usage:
+//   node check-pinned-bugs.mjs [--root <dir>] [--summary <file>] [paths...]
+//
+// Default paths: the root directory, scanned recursively for
+// *.{test,spec}.{js,mjs,cjs,ts,mts,cts,jsx,tsx}. node_modules, dist, build,
+// coverage and .git are skipped.
+//
+// Exit codes: 0 = every expected-fail test is pinned, 1 = unpinned or invalid.
+import { appendFileSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { join, relative, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const BT = String.fromCharCode(96);
+
+export const ISSUE_RE = /\bWYREAI-\d+\b|(?:^|[^\w&])#\d+\b/i;
+const TEST_FILE_RE = /\.(test|spec)\.(js|mjs|cjs|ts|mts|cts|jsx|tsx)$/;
+const SKIP_DIRS = new Set(['node_modules', 'dist', 'build', 'coverage', '.git', '.reusable-workflows']);
+// Modifiers that can sit between the callee and '.fails' or after it.
+const MODIFIERS = new Set(['concurrent', 'sequential', 'skip', 'only', 'todo', 'shuffle']);
+
+export function parseArgs(argv) {
+  const opts = { root: process.cwd(), paths: [], summary: process.env.GITHUB_STEP_SUMMARY || '' };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--root') opts.root = argv[++i];
+    else if (a === '--summary') opts.summary = argv[++i];
+    else if (a.startsWith('--')) throw new Error('unknown argument: ' + a);
+    else opts.paths.push(a);
+  }
+  if (opts.root === undefined) throw new Error('--root needs a value');
+  return opts;
+}
+
+export function listTestFiles(root, paths = []) {
+  const out = [];
+  const visit = (p) => {
+    let st;
+    try { st = statSync(p); } catch { return; }
+    if (st.isDirectory()) {
+      for (const name of readdirSync(p).sort()) {
+        if (SKIP_DIRS.has(name)) continue;
+        visit(join(p, name));
+      }
+    } else if (st.isFile() && TEST_FILE_RE.test(p)) {
+      out.push(p);
+    }
+  };
+  for (const p of paths.length ? paths : [root]) visit(resolve(root, p));
+  return [...new Set(out)].sort();
+}
+
+/**
+ * Tokenize JS/TS well enough to tell code from comments, strings, template
+ * literals and regex literals. Returns tokens:
+ *   { type: 'id'|'punct'|'string'|'template'|'regex'|'number', value, line }
+ * Comments and whitespace are dropped. A template literal is one token whose
+ * text includes the raw text of its interpolation expressions.
+ */
+export function tokenize(src) {
+  const toks = [];
+  let i = 0;
+  let line = 1;
+  const n = src.length;
+  const regexAllowed = () => {
+    const p = toks[toks.length - 1];
+    if (!p) return true;
+    if (p.type === 'punct') return !/^(\)|\]|\})$/.test(p.value);
+    if (p.type === 'id') return /^(return|typeof|instanceof|in|of|new|delete|void|throw|case|do|else|yield|await)$/.test(p.value);
+    return false;
+  };
+  while (i < n) {
+    const c = src[i];
+    if (c === '\n') { line++; i++; continue; }
+    if (/\s/.test(c)) { i++; continue; }
+    if (c === '/' && src[i + 1] === '/') { while (i < n && src[i] !== '\n') i++; continue; }
+    if (c === '/' && src[i + 1] === '*') {
+      i += 2;
+      while (i < n && !(src[i] === '*' && src[i + 1] === '/')) { if (src[i] === '\n') line++; i++; }
+      i += 2;
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      const startLine = line;
+      let j = i + 1;
+      let val = '';
+      while (j < n && src[j] !== c) {
+        if (src[j] === '\\') { val += src[j + 1] === 'n' ? '\n' : src[j + 1]; j += 2; continue; }
+        if (src[j] === '\n') line++;
+        val += src[j];
+        j++;
+      }
+      toks.push({ type: 'string', value: val, line: startLine });
+      i = j + 1;
+      continue;
+    }
+    if (c === BT) {
+      const startLine = line;
+      let j = i + 1;
+      let val = '';
+      let depth = 0;
+      while (j < n) {
+        const d = src[j];
+        if (depth === 0 && d === BT) break;
+        if (d === '\\') { val += src[j + 1]; j += 2; continue; }
+        if (depth === 0 && d === '$' && src[j + 1] === '{') { depth = 1; val += '$' + '{'; j += 2; continue; }
+        if (depth > 0 && d === '{') depth++;
+        if (depth > 0 && d === '}') depth--;
+        if (d === '\n') line++;
+        val += d;
+        j++;
+      }
+      toks.push({ type: 'template', value: val, line: startLine });
+      i = j + 1;
+      continue;
+    }
+    if (c === '/' && regexAllowed()) {
+      const startLine = line;
+      let j = i + 1;
+      let inClass = false;
+      let ok = false;
+      while (j < n && src[j] !== '\n') {
+        if (src[j] === '\\') { j += 2; continue; }
+        if (src[j] === '[') inClass = true;
+        else if (src[j] === ']') inClass = false;
+        else if (src[j] === '/' && !inClass) { ok = true; break; }
+        j++;
+      }
+      if (ok) {
+        j++;
+        while (j < n && /[a-z]/i.test(src[j])) j++;
+        toks.push({ type: 'regex', value: src.slice(i, j), line: startLine });
+        i = j;
+        continue;
+      }
+    }
+    if (/[A-Za-z_$]/.test(c)) {
+      let j = i + 1;
+      while (j < n && /[\w$]/.test(src[j])) j++;
+      toks.push({ type: 'id', value: src.slice(i, j), line });
+      i = j;
+      continue;
+    }
+    if (/[0-9]/.test(c)) {
+      let j = i + 1;
+      while (j < n && /[\w.]/.test(src[j])) j++;
+      toks.push({ type: 'number', value: src.slice(i, j), line });
+      i = j;
+      continue;
+    }
+    toks.push({ type: 'punct', value: c, line });
+    i++;
+  }
+  return toks;
+}
+
+const isPunct = (t, v) => t && t.type === 'punct' && t.value === v;
+const isId = (t, v) => t && t.type === 'id' && (v === undefined || t.value === v);
+
+/** Index of the ')' matching the '(' at open, or -1. */
+function matchParen(toks, open) {
+  let depth = 0;
+  for (let k = open; k < toks.length; k++) {
+    if (isPunct(toks[k], '(') || isPunct(toks[k], '[') || isPunct(toks[k], '{')) depth++;
+    else if (isPunct(toks[k], ')') || isPunct(toks[k], ']') || isPunct(toks[k], '}')) {
+      depth--;
+      if (depth === 0) return k;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Find expected-fail tests in a source file.
+ * Returns [{ line, callee, title, issues, pinned }].
+ */
+export function findExpectedFails(src) {
+  const toks = tokenize(src);
+  const found = [];
+  for (let k = 0; k < toks.length; k++) {
+    if (!(isPunct(toks[k], '.') && isId(toks[k + 1], 'fails'))) continue;
+    // Must be a member access on a callee (it, test, describe, or a modifier chain).
+    const before = toks[k - 1];
+    if (!(isId(before) || isPunct(before, ')') || isPunct(before, ']'))) continue;
+
+    // Walk back to the root callee name for reporting.
+    // Chain identifiers are at k-1, k-3, ... ; the leftmost non-modifier one is the root callee.
+    let callee = before && before.type === 'id' ? before.value : '(expression)';
+    for (let b = k - 1; b >= 0; b -= 2) {
+      if (!isId(toks[b])) break;
+      if (!MODIFIERS.has(toks[b].value)) callee = toks[b].value;
+      if (!(b >= 1 && isPunct(toks[b - 1], '.'))) break;
+    }
+
+    // Walk forward over modifiers: .fails.each(...)(...) or .fails.each tagged template.
+    let p = k + 2;
+    let isEach = false;
+    while (isPunct(toks[p], '.') && isId(toks[p + 1])) {
+      const mod = toks[p + 1].value;
+      if (mod === 'each') {
+        isEach = true;
+        p += 2;
+        if (isPunct(toks[p], '(')) {
+          const e = matchParen(toks, p);
+          if (e < 0) break;
+          p = e + 1;
+        } else if (toks[p] && toks[p].type === 'template') {
+          p += 1;
+        }
+        continue;
+      }
+      if (MODIFIERS.has(mod)) { p += 2; continue; }
+      break;
+    }
+    if (!isPunct(toks[p], '(')) continue; // e.g. a property named fails, not a call
+
+    // Title: first string/template literal among the top-level arguments.
+    const end = matchParen(toks, p);
+    let title = null;
+    let depth = 0;
+    for (let q = p; q >= 0 && q < (end < 0 ? toks.length : end); q++) {
+      const t = toks[q];
+      if (isPunct(t, '(') || isPunct(t, '[') || isPunct(t, '{')) { depth++; continue; }
+      if (isPunct(t, ')') || isPunct(t, ']') || isPunct(t, '}')) { depth--; continue; }
+      if (depth === 1 && (t.type === 'string' || t.type === 'template')) { title = t.value; break; }
+    }
+    const issues = title ? (title.match(new RegExp(ISSUE_RE.source, 'gi')) || []).map((s) => s.replace(/^[^W#]+/i, '')) : [];
+    found.push({
+      line: toks[k + 1].line,
+      callee: callee + '.fails' + (isEach ? '.each' : ''),
+      title,
+      issues,
+      pinned: issues.length > 0,
+    });
+  }
+  return found;
+}
+
+export function scan(root, paths = []) {
+  const results = [];
+  for (const file of listTestFiles(root, paths)) {
+    const rel = relative(root, file) || file;
+    for (const f of findExpectedFails(readFileSync(file, 'utf8'))) results.push({ file: rel, ...f });
+  }
+  return results;
+}
+
+const cell = (s) => String(s ?? '').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+
+export function renderTable(results) {
+  const unpinned = results.filter((r) => !r.pinned);
+  const lines = ['## Pinned expected-fail bug tests', ''];
+  if (!results.length) {
+    lines.push('No expected-fail (.fails) tests found.', '');
+  } else {
+    lines.push('| File | Line | Call | Title | Issue | Status |', '| --- | ---: | --- | --- | --- | --- |');
+    for (const r of results) {
+      lines.push('| ' + cell(r.file) + ' | ' + r.line + ' | ' + BT + r.callee + BT + ' | ' + cell(r.title ?? '(no literal title)') + ' | ' + (r.issues.join(', ') || '-') + ' | ' + (r.pinned ? 'pinned' : 'UNPINNED') + ' |');
+    }
+    lines.push('');
+  }
+  lines.push(unpinned.length
+    ? '**FAIL:** ' + unpinned.length + ' expected-fail test(s) do not cite a tracking issue. Put the issue ID (WYREAI-1234 or #1234) in the test title.'
+    : '**PASS:** ' + results.length + ' expected-fail test(s), all pinned to a tracking issue.');
+  return lines.join('\n') + '\n';
+}
+
+export function main(argv) {
+  let opts;
+  try {
+    opts = parseArgs(argv);
+  } catch (err) {
+    console.error('check-pinned-bugs: ' + err.message);
+    return 1;
+  }
+  const root = resolve(opts.root);
+  const results = scan(root, opts.paths);
+  const text = renderTable(results);
+  process.stdout.write(text);
+  if (opts.summary) {
+    try { appendFileSync(opts.summary, text + '\n'); } catch (err) { console.error('check-pinned-bugs: cannot write summary: ' + err.message); }
+  }
+  for (const r of results.filter((x) => !x.pinned)) {
+    console.log('::error file=' + r.file + ',line=' + r.line + '::expected-fail test ' + r.callee + ' is not pinned to a tracking issue (cite WYREAI-<n> or #<n> in the title)');
+  }
+  return results.some((r) => !r.pinned) ? 1 : 0;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  process.exit(main(process.argv.slice(2)));
+}

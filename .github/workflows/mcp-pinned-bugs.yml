@@ -1,0 +1,88 @@
+name: MCP Pinned Bug Tests (reusable)
+
+# Pinned expected-fail ("xfail") bug tests.
+#
+# Encode a known bug as a Vitest expected-fail test whose title cites the
+# tracking issue:
+#
+#   it.fails('WYREAI-1234: list returns duplicate devices', async () => {
+#     const devices = await client.listDevices();
+#     expect(new Set(devices.map((d) => d.id)).size).toBe(devices.length);
+#   });
+#
+# While the bug exists the body fails, so the expected-fail test passes. The
+# moment a fix lands the body passes and Vitest fails the run with
+# "Expect test to fail", which tells you to drop '.fails' and close the issue.
+#
+# This workflow enforces the pinning rule: every '.fails(' test
+# (it.fails, test.fails, describe.fails, including .each and modifiers) must
+# cite a tracking issue (WYREAI-<number> or #<number>) in its title. It lists
+# all active pinned bugs in the job summary. It does not run the tests; the
+# normal test job does that, and that is where an unexpected pass fails.
+#
+# Least privilege: contents: read only. No install, no secrets.
+#
+# Caller (pin to a full commit SHA):
+#   jobs:
+#     pinned-bugs:
+#       permissions:
+#         contents: read
+#       uses: WYRE-AI/reusable-workflows/.github/workflows/mcp-pinned-bugs.yml@<sha>
+
+on:
+  workflow_call:
+    inputs:
+      node-version:
+        description: 'Node.js version used to run the checker (no dependencies needed).'
+        required: false
+        type: string
+        default: '22'
+      paths:
+        description: 'Space-separated files or directories to scan, relative to the repo root. Empty = whole repo.'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mcp-pinned-bugs-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pinned-bugs:
+    name: Pinned bug tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10  # v6.0.3
+        with:
+          persist-credentials: false
+
+      # Check this repository out at the exact commit of the workflow file
+      # being run, so the checker always matches the pinned workflow version.
+      - name: Fetch checker script
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10  # v6.0.3
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .reusable-workflows-scripts
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e  # v6.4.0
+        with:
+          node-version: ${{ inputs.node-version }}
+
+      - name: Check pinned expected-fail tests
+        env:
+          PATHS: ${{ inputs.paths }}
+        run: |
+          # PATHS is split on whitespace on purpose.
+          # shellcheck disable=SC2086
+          node .reusable-workflows-scripts/scripts/check-pinned-bugs.mjs $PATHS
