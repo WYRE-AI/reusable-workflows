@@ -189,3 +189,35 @@ test('the scan does not follow symlinks outside the root, and missing requested 
   assert.equal(main(['--root', root, '--summary', '', 'does-not-exist']), 1);
   assert.equal(main(['--root', root, '--summary', '', outside]), 1);
 });
+
+test('an explicit path outside the root is never listed or scanned', () => {
+  const outside = mkdtempSync(join(tmpdir(), 'pinned-outside2-'));
+  const outsideFile = join(outside, 'a.test.ts');
+  writeFileSync(outsideFile, "it.fails('WYREAI-5 outside', () => {});");
+  const root = mkdtempSync(join(tmpdir(), 'pinned-root2-'));
+  writeFileSync(join(root, 'a.test.ts'), "it.fails('WYREAI-1 ok', () => {});");
+  symlinkSync(outsideFile, join(root, 'out-link.test.ts'));
+  for (const p of [outsideFile, outside, 'out-link.test.ts']) {
+    const missing = [];
+    const files = listTestFiles(root, [p], missing);
+    assert.deepEqual(files, [], p);
+    assert.equal(missing.length, 1, p);
+    assert.deepEqual(scan(root, [p]), [], p);
+    assert.equal(main(['--root', root, '--summary', '', p]), 1, p);
+  }
+  // A symlink inside the root that resolves inside the root is still scanned.
+  symlinkSync(join(root, 'a.test.ts'), join(root, 'in-link.test.ts'));
+  assert.deepEqual(listTestFiles(root, ['in-link.test.ts']).map((f) => f.slice(root.length + 1)), ['in-link.test.ts']);
+});
+
+test('an explicitly requested dangling symlink fails, incidental ones are skipped', () => {
+  const root = mkdtempSync(join(tmpdir(), 'pinned-dangling-'));
+  writeFileSync(join(root, 'a.test.ts'), "it.fails('WYREAI-1 ok', () => {});");
+  symlinkSync(join(root, 'does-not-exist.test.ts'), join(root, 'dangling.test.ts'));
+  const missing = [];
+  assert.deepEqual(listTestFiles(root, ['dangling.test.ts'], missing), []);
+  assert.deepEqual(missing, ['dangling.test.ts']);
+  assert.equal(main(['--root', root, '--summary', '', 'dangling.test.ts']), 1);
+  // Walking the directory skips the dangling symlink and succeeds.
+  assert.equal(main(['--root', root, '--summary', '']), 0);
+});

@@ -86,11 +86,21 @@ export function listTestFiles(root, paths = [], missing = []) {
   };
   for (const p of paths.length ? paths : [root]) {
     const target = resolve(root, p);
-    if (!visit(target)) { missing.push(p); continue; }
-    // An explicit path outside the root is not scanned.
+    // Validate an explicitly requested path BEFORE visiting it, so a file
+    // outside the root is never read. Missing paths and dangling symlinks
+    // are recorded so the caller fails instead of scanning nothing.
+    let real;
     try {
-      if (!insideRoot(rootReal, realpathSync(target))) missing.push(p + ' (resolves outside the root)');
-    } catch { /* dangling symlink: nothing to scan */ }
+      real = realpathSync(target);
+    } catch {
+      missing.push(p);
+      continue;
+    }
+    if (!insideRoot(rootReal, real)) {
+      missing.push(p + ' (resolves outside the root)');
+      continue;
+    }
+    visit(target);
   }
   return [...new Set(out)].sort();
 }

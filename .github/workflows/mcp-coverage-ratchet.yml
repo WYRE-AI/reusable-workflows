@@ -222,11 +222,15 @@ jobs:
             npm ci --ignore-scripts && bash -eo pipefail -c "$COVERAGE_COMMAND"
             rc=$?
             set -e
-            if [ -f "$SUMMARY_PATH" ]; then
+            # Only a successful baseline run counts; a failed run may leave a
+            # partial summary, which must not become the comparison standard.
+            if [ "$rc" -eq 0 ] && [ -f "$SUMMARY_PATH" ]; then
               cp "$SUMMARY_PATH" "$out"
               echo "label=base ${BASE_SHA:0:12}" >> "$GITHUB_OUTPUT"
+            elif [ "$rc" -ne 0 ]; then
+              echo "::warning::baseline install or coverage command failed on base commit $BASE_SHA (exit $rc); ratchet has no baseline"
             else
-              echo "::warning::base commit $BASE_SHA produced no $SUMMARY_PATH (exit $rc); ratchet has no baseline"
+              echo "::warning::base commit $BASE_SHA produced no $SUMMARY_PATH; ratchet has no baseline"
             fi
           fi
           if [ -f "$out" ]; then echo "have=true" >> "$GITHUB_OUTPUT"; else echo "have=false" >> "$GITHUB_OUTPUT"; fi
