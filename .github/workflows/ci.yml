@@ -32,6 +32,7 @@ jobs:
     name: Coverage ratchet (fixture)
     permissions:
       contents: read
+      packages: read   # ceiling must include the packages: read the called job requests
     uses: ./.github/workflows/mcp-coverage-ratchet.yml
     with:
       working-directory: test/fixtures/ratchet-sample
