@@ -20,8 +20,8 @@
 // coverage and .git are skipped.
 //
 // Exit codes: 0 = every expected-fail test is pinned, 1 = unpinned or invalid.
-import { appendFileSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { join, relative, resolve } from 'node:path';
+import { appendFileSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const BT = String.fromCharCode(96);
@@ -46,12 +46,35 @@ export function parseArgs(argv) {
   return opts;
 }
 
-export function listTestFiles(root, paths = []) {
+const insideRoot = (rootReal, p) => {
+  const rel = relative(rootReal, p);
+  return rel === '' || (rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel));
+};
+
+/**
+ * List test files under root. Symlinks are followed only when their real
+ * target stays inside the real root, so the scan never leaves the checkout.
+ * Requested paths that do not exist are returned in 'missing'.
+ */
+export function listTestFiles(root, paths = [], missing = []) {
   const out = [];
+  let rootReal;
+  try { rootReal = realpathSync(root); } catch { rootReal = resolve(root); }
+  const seenDirs = new Set();
   const visit = (p) => {
-    let st;
-    try { st = statSync(p); } catch { return; }
+    let lst;
+    try { lst = lstatSync(p); } catch { return false; }
+    let st = lst;
+    if (lst.isSymbolicLink()) {
+      let real;
+      try { real = realpathSync(p); st = statSync(real); } catch { return true; }
+      if (!insideRoot(rootReal, real)) return true;
+    }
     if (st.isDirectory()) {
+      let real;
+      try { real = realpathSync(p); } catch { return true; }
+      if (seenDirs.has(real)) return true;
+      seenDirs.add(real);
       for (const name of readdirSync(p).sort()) {
         if (SKIP_DIRS.has(name)) continue;
         visit(join(p, name));
@@ -59,9 +82,46 @@ export function listTestFiles(root, paths = []) {
     } else if (st.isFile() && TEST_FILE_RE.test(p)) {
       out.push(p);
     }
+    return true;
   };
-  for (const p of paths.length ? paths : [root]) visit(resolve(root, p));
+  for (const p of paths.length ? paths : [root]) {
+    const target = resolve(root, p);
+    if (!visit(target)) { missing.push(p); continue; }
+    // An explicit path outside the root is not scanned.
+    try {
+      if (!insideRoot(rootReal, realpathSync(target))) missing.push(p + ' (resolves outside the root)');
+    } catch { /* dangling symlink: nothing to scan */ }
+  }
   return [...new Set(out)].sort();
+}
+
+/**
+ * Decode one JavaScript string escape starting at src[j] (src[j] === '\\').
+ * Returns [decoded, nextIndex]. Unknown escapes decode to the escaped char.
+ */
+function decodeEscape(src, j) {
+  const e = src[j + 1];
+  if (e === undefined) return ['', j + 1];
+  const simple = { n: '\n', t: '\t', r: '\r', b: '\b', f: '\f', v: '\v', '0': '\0' };
+  if (e === '\n') return ['', j + 2]; // line continuation
+  if (e === '\r') return ['', src[j + 2] === '\n' ? j + 3 : j + 2];
+  if (e === 'x' && /^[0-9a-fA-F]{2}$/.test(src.slice(j + 2, j + 4))) {
+    return [String.fromCharCode(parseInt(src.slice(j + 2, j + 4), 16)), j + 4];
+  }
+  if (e === 'u') {
+    if (src[j + 2] === '{') {
+      const end = src.indexOf('}', j + 3);
+      const hex = end > 0 ? src.slice(j + 3, end) : '';
+      if (/^[0-9a-fA-F]{1,6}$/.test(hex) && parseInt(hex, 16) <= 0x10ffff) {
+        return [String.fromCodePoint(parseInt(hex, 16)), end + 1];
+      }
+    } else if (/^[0-9a-fA-F]{4}$/.test(src.slice(j + 2, j + 6))) {
+      return [String.fromCharCode(parseInt(src.slice(j + 2, j + 6), 16)), j + 6];
+    }
+    return ['u', j + 2];
+  }
+  if (Object.prototype.hasOwnProperty.call(simple, e)) return [simple[e], j + 2];
+  return [e, j + 2];
 }
 
 /**
@@ -125,7 +185,7 @@ export function tokenize(src) {
       let j = i + 1;
       let val = '';
       while (j < n && src[j] !== c) {
-        if (src[j] === '\\') { val += src[j + 1] === 'n' ? '\n' : src[j + 1]; j += 2; continue; }
+        if (src[j] === '\\') { const [d, nj] = decodeEscape(src, j); val += d; j = nj; continue; }
         if (src[j] === '\n') line++;
         val += src[j];
         j++;
@@ -139,18 +199,20 @@ export function tokenize(src) {
       let j = i + 1;
       let val = '';
       let depth = 0;
+      let interpolated = false;
       while (j < n) {
         const d = src[j];
         if (depth === 0 && d === BT) break;
-        if (d === '\\') { val += src[j + 1]; j += 2; continue; }
-        if (depth === 0 && d === '$' && src[j + 1] === '{') { depth = 1; val += '$' + '{'; j += 2; continue; }
+        // An escaped backslash or escaped '$' is literal text, not interpolation.
+        if (d === '\\') { const [dec, nj] = decodeEscape(src, j); if (depth === 0) val += dec; else val += src.slice(j, nj); j = nj; continue; }
+        if (depth === 0 && d === '$' && src[j + 1] === '{') { depth = 1; interpolated = true; val += '$' + '{'; j += 2; continue; }
         if (depth > 0 && d === '{') depth++;
         if (depth > 0 && d === '}') depth--;
         if (d === '\n') line++;
         val += d;
         j++;
       }
-      toks.push({ type: 'template', value: val, line: startLine });
+      toks.push({ type: 'template', value: val, line: startLine, interpolated });
       i = j + 1;
       continue;
     }
@@ -275,7 +337,7 @@ export function findExpectedFails(src) {
     if (first && (first.type === 'string' || first.type === 'template') && (isPunct(after, ',') || isPunct(after, ')'))) {
       // A template literal with interpolation is computed at runtime; an issue ID
       // inside the expression may not appear in the rendered title.
-      const interpolated = first.type === 'template' && first.value.includes('$' + '{');
+      const interpolated = first.type === 'template' && first.interpolated === true;
       if (!interpolated) title = first.value;
     }
     const issues = title ? (title.match(new RegExp(ISSUE_RE.source, 'gi')) || []).map((s) => s.replace(/^[^W#]+/i, '')) : [];
@@ -290,9 +352,9 @@ export function findExpectedFails(src) {
   return found;
 }
 
-export function scan(root, paths = []) {
+export function scan(root, paths = [], missing = []) {
   const results = [];
-  for (const file of listTestFiles(root, paths)) {
+  for (const file of listTestFiles(root, paths, missing)) {
     const rel = relative(root, file) || file;
     for (const f of findExpectedFails(readFileSync(file, 'utf8'))) results.push({ file: rel, ...f });
   }
@@ -328,7 +390,16 @@ export function main(argv) {
     return 1;
   }
   const root = resolve(opts.root);
-  const results = scan(root, opts.paths);
+  const missing = [];
+  const results = scan(root, opts.paths, missing);
+  if (missing.length) {
+    const msg = 'check-pinned-bugs: requested path(s) not found or outside the root: ' + missing.join(', ');
+    console.error(msg);
+    if (opts.summary) {
+      try { appendFileSync(opts.summary, '## Pinned expected-fail bug tests\n\n**FAIL:** ' + msg + '\n'); } catch {}
+    }
+    return 1;
+  }
   const text = renderTable(results);
   process.stdout.write(text);
   if (opts.summary) {

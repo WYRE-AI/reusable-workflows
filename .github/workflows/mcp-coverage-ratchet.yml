@@ -160,6 +160,7 @@ jobs:
           #    would give a wrong verdict.
           if [ -z "$sha" ]; then
             auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+            echo "::add-mask::$auth"
             if git -c http.extraheader="AUTHORIZATION: basic $auth" fetch --no-tags origin "$ref"; then
               sha=$(git rev-parse --verify --quiet 'FETCH_HEAD^{commit}' || true)
             fi

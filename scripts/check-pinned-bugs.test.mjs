@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { findExpectedFails, listTestFiles, scan, main } from './check-pinned-bugs.mjs';
@@ -151,4 +151,41 @@ test('a template literal title with interpolation is not statically pinned', () 
   assert.equal(r[0].pinned, false);
   const staticTpl = 'it.fails(' + bt + 'WYREAI-8 static template' + bt + ', () => {});';
   assert.equal(findExpectedFails(staticTpl)[0].pinned, true);
+});
+
+test('an escaped interpolation marker in a static template title stays pinned', () => {
+  const bt = String.fromCharCode(96);
+  const bs = String.fromCharCode(92);
+  const r = findExpectedFails('it.fails(' + bt + 'WYREAI-8: literal ' + bs + '${name}' + bt + ', () => {});');
+  assert.equal(r.length, 1);
+  assert.equal(r[0].pinned, true);
+  const dyn = findExpectedFails('it.fails(' + bt + 'case ' + '${name}' + bt + ', () => {});');
+  assert.equal(dyn[0].pinned, false);
+  // Escaped backslash followed by interpolation is still interpolation.
+  const dyn2 = findExpectedFails('it.fails(' + bt + 'WYREAI-8 ' + bs + bs + '${name}' + bt + ', () => {});');
+  assert.equal(dyn2[0].pinned, false);
+});
+
+test('JavaScript escapes in titles are decoded before matching issue IDs', () => {
+  const bs = String.fromCharCode(92);
+  assert.equal(findExpectedFails("it.fails('" + bs + "u0057YREAI-9 escaped', () => {})")[0].pinned, true);
+  assert.equal(findExpectedFails("it.fails('WYREAI-" + bs + "u0039 hex', () => {})")[0].issues[0], 'WYREAI-9');
+  assert.equal(findExpectedFails("it.fails('" + bs + "x57YREAI-3', () => {})")[0].pinned, true);
+});
+
+test('the scan does not follow symlinks outside the root, and missing requested paths fail', () => {
+  const outside = mkdtempSync(join(tmpdir(), 'pinned-outside-'));
+  writeFileSync(join(outside, 'leak.test.ts'), "it.fails('unpinned outside', () => {});");
+  const root = mkdtempSync(join(tmpdir(), 'pinned-links-'));
+  mkdirSync(join(root, 'src'));
+  writeFileSync(join(root, 'src', 'a.test.ts'), "it.fails('WYREAI-1 ok', () => {});");
+  symlinkSync(outside, join(root, 'linked-dir'));
+  symlinkSync(join(outside, 'leak.test.ts'), join(root, 'linked.test.ts'));
+  symlinkSync(join(root, 'src'), join(root, 'inside-link'));
+  const res = scan(root);
+  assert.equal(res.some((r) => /outside/.test(r.title ?? '')), false);
+  assert.equal(res.length, 1); // src/a.test.ts, reached once (directly or via the inside symlink)
+  assert.equal(main(['--root', root, '--summary', '']), 0);
+  assert.equal(main(['--root', root, '--summary', '', 'does-not-exist']), 1);
+  assert.equal(main(['--root', root, '--summary', '', outside]), 1);
 });
