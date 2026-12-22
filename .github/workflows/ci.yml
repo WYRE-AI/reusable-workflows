@@ -36,6 +36,10 @@ jobs:
     uses: ./.github/workflows/mcp-coverage-ratchet.yml
     with:
       working-directory: test/fixtures/ratchet-sample
+      # The fixture does not exist on main yet, so use the PR head as the
+      # baseline. That exercises the base worktree, install, coverage and
+      # compare path; equal coverage must pass.
+      base-ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
   pinned-ok:
     name: Pinned bugs (fixture)
