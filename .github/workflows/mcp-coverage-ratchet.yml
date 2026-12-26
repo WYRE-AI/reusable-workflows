@@ -1,0 +1,249 @@
+name: MCP Coverage Ratchet (reusable)
+
+# Fails a pull request when Vitest coverage (lines, statements, functions,
+# branches) drops below the coverage of the PR's base commit.
+#
+# How the baseline is obtained:
+#   - baseline-file set: compare against that committed coverage-summary.json
+#     as it exists on the base commit (a PR cannot lower its own baseline).
+#   - otherwise: check the base commit out into a separate worktree, install
+#     and run the same coverage command there.
+# If the base has no coverage summary (for example the base predates coverage,
+# or the base coverage run fails to produce one), the check passes with a
+# "no baseline" note in the job summary.
+#
+# Least privilege: contents: read + packages: read (npm ci of @wyre-* SDKs
+# from GitHub Packages, same as mcp-server-verify.yml). No secrets other than
+# the automatic GITHUB_TOKEN. Checkouts use persist-credentials: false and
+# dependencies install with npm ci --ignore-scripts.
+#
+# Caller (pin to a full commit SHA):
+#   jobs:
+#     coverage:
+#       permissions:
+#         contents: read
+#         packages: read
+#       uses: WYRE-AI/reusable-workflows/.github/workflows/mcp-coverage-ratchet.yml@<sha>
+
+on:
+  workflow_call:
+    inputs:
+      node-version:
+        description: 'Node.js version for install and coverage.'
+        required: false
+        type: string
+        default: '22'
+      coverage-command:
+        description: 'Command that runs the tests with coverage and writes a Vitest/Istanbul json-summary report. It must not rewrite tracked files.'
+        required: false
+        type: string
+        default: 'npx --no-install vitest run --coverage.enabled --coverage.reporter=json-summary'
+      summary-path:
+        description: 'Path of the json-summary report, relative to working-directory.'
+        required: false
+        type: string
+        default: 'coverage/coverage-summary.json'
+      tolerance:
+        description: 'Allowed drop in percentage points per metric (0 = no drop allowed).'
+        required: false
+        type: string
+        default: '0'
+      baseline-file:
+        description: 'Optional committed baseline coverage-summary.json, relative to working-directory. Empty = compute the baseline from the base commit.'
+        required: false
+        type: string
+        default: ''
+      base-ref:
+        description: 'Base commit to compare against. Empty = pull_request.base.sha, else the default branch.'
+        required: false
+        type: string
+        default: ''
+      working-directory:
+        description: 'Directory of the package to measure.'
+        required: false
+        type: string
+        default: '.'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mcp-coverage-ratchet-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  coverage-ratchet:
+    name: Coverage ratchet
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read   # npm ci of @wyre-technology/* / @wyre-ai/* SDKs from GitHub Packages
+    env:
+      WORKING_DIRECTORY: ${{ inputs.working-directory }}
+      COVERAGE_COMMAND: ${{ inputs.coverage-command }}
+      SUMMARY_PATH: ${{ inputs.summary-path }}
+      TOLERANCE: ${{ inputs.tolerance }}
+      BASELINE_FILE: ${{ inputs.baseline-file }}
+
+    steps:
+      - name: Checkout PR head
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10  # v6.0.3
+        with:
+          # The head commit itself, not the temporary merge commit, so the PR
+          # side is measured on exactly what the PR proposes.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      # The scripts live in this repository, not in the caller. Check this
+      # repository out at the exact commit of the workflow file being run,
+      # copy the scripts out, and remove the checkout so it cannot affect
+      # coverage measurement.
+      - name: Fetch ratchet scripts
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10  # v6.0.3
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .reusable-workflows-scripts
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      - name: Stage ratchet scripts
+        run: |
+          mkdir -p "$RUNNER_TEMP/rw-scripts"
+          cp .reusable-workflows-scripts/scripts/coverage-ratchet.mjs "$RUNNER_TEMP/rw-scripts/"
+          rm -rf .reusable-workflows-scripts
+
+      - name: Setup Node.js
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e  # v6.4.0
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: 'npm'
+          cache-dependency-path: ${{ inputs.working-directory }}/package-lock.json
+          registry-url: 'https://npm.pkg.github.com'
+          scope: '@wyre-ai'
+
+      - name: Add legacy npm scope registry (migration compat)
+        run: echo "@wyre-technology:registry=https://npm.pkg.github.com" >> "$NPM_CONFIG_USERCONFIG"
+
+      - name: Resolve base commit
+        id: base
+        env:
+          INPUT_BASE_REF: ${{ inputs.base-ref }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          # Only used for a last-resort fetch; passed via env and never written to git config.
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -n "$INPUT_BASE_REF" ]; then
+            ref="$INPUT_BASE_REF"
+          elif [ -n "$PR_BASE_SHA" ]; then
+            ref="$PR_BASE_SHA"
+          else
+            ref="origin/$DEFAULT_BRANCH"
+          fi
+          # 1. Direct resolution (full SHAs, and refs already present locally).
+          sha=$(git rev-parse --verify --quiet "$ref^{commit}" || true)
+          # 2. A branch such as main, origin/main or refs/heads/main is stored by
+          #    checkout as refs/remotes/origin/<name>. Look there before any fetch:
+          #    checkout uses persist-credentials: false, so an unauthenticated fetch
+          #    fails on private repositories.
+          if [ -z "$sha" ]; then
+            branch="${ref#refs/heads/}"
+            branch="${branch#refs/remotes/origin/}"
+            branch="${branch#origin/}"
+            sha=$(git rev-parse --verify --quiet "refs/remotes/origin/${branch}^{commit}" || true)
+          fi
+          # 3. Last resort: an authenticated fetch, resolved through FETCH_HEAD.
+          #    Never fall back to another ref: comparing against the wrong base
+          #    would give a wrong verdict.
+          if [ -z "$sha" ]; then
+            auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+            echo "::add-mask::$auth"
+            if git -c http.extraheader="AUTHORIZATION: basic $auth" fetch --no-tags origin "$ref"; then
+              sha=$(git rev-parse --verify --quiet 'FETCH_HEAD^{commit}' || true)
+            fi
+            unset auth
+          fi
+          if [ -z "$sha" ]; then
+            echo "::error::cannot resolve base ref '$ref'"
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Base commit: $sha (from $ref)"
+
+      - name: Install dependencies (PR head)
+        working-directory: ${{ inputs.working-directory }}
+        run: npm ci --ignore-scripts
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Measure coverage (PR head)
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          rm -f "$SUMMARY_PATH"
+          bash -eo pipefail -c "$COVERAGE_COMMAND"
+          if [ ! -f "$SUMMARY_PATH" ]; then
+            echo "::error::coverage command did not write $SUMMARY_PATH. Is @vitest/coverage-v8 installed and the json-summary reporter enabled?"
+            exit 1
+          fi
+          cp "$SUMMARY_PATH" "$RUNNER_TEMP/pr-coverage-summary.json"
+
+      - name: Measure coverage (base)
+        id: baseline
+        env:
+          BASE_SHA: ${{ steps.base.outputs.sha }}
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          base_dir="$RUNNER_TEMP/ratchet-base"
+          git worktree add --detach "$base_dir" "$BASE_SHA"
+          if [ -d "$base_dir/$WORKING_DIRECTORY" ]; then
+            cd "$base_dir/$WORKING_DIRECTORY"
+          else
+            echo "::warning::working-directory $WORKING_DIRECTORY does not exist on base commit $BASE_SHA; ratchet has no baseline"
+            echo "have=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          out="$RUNNER_TEMP/base-coverage-summary.json"
+          rm -f "$out"
+          if [ -n "$BASELINE_FILE" ]; then
+            if [ -f "$BASELINE_FILE" ]; then
+              cp "$BASELINE_FILE" "$out"
+              echo "label=committed $BASELINE_FILE at ${BASE_SHA:0:12}" >> "$GITHUB_OUTPUT"
+            else
+              echo "::warning::baseline-file $BASELINE_FILE is not on the base commit $BASE_SHA"
+            fi
+          else
+            # Drop a summary tracked by the base commit, so a failed install or
+            # coverage run cannot pass the stale file off as newly measured.
+            rm -f "$SUMMARY_PATH"
+            set +e
+            npm ci --ignore-scripts && bash -eo pipefail -c "$COVERAGE_COMMAND"
+            rc=$?
+            set -e
+            # Only a successful baseline run counts; a failed run may leave a
+            # partial summary, which must not become the comparison standard.
+            if [ "$rc" -eq 0 ] && [ -f "$SUMMARY_PATH" ]; then
+              cp "$SUMMARY_PATH" "$out"
+              echo "label=base ${BASE_SHA:0:12}" >> "$GITHUB_OUTPUT"
+            elif [ "$rc" -ne 0 ]; then
+              echo "::warning::baseline install or coverage command failed on base commit $BASE_SHA (exit $rc); ratchet has no baseline"
+            else
+              echo "::warning::base commit $BASE_SHA produced no $SUMMARY_PATH; ratchet has no baseline"
+            fi
+          fi
+          if [ -f "$out" ]; then echo "have=true" >> "$GITHUB_OUTPUT"; else echo "have=false" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Compare coverage
+        env:
+          HAVE_BASELINE: ${{ steps.baseline.outputs.have }}
+          BASELINE_LABEL: ${{ steps.baseline.outputs.label }}
+        run: |
+          args=(--current "$RUNNER_TEMP/pr-coverage-summary.json" --tolerance "$TOLERANCE")
+          if [ "$HAVE_BASELINE" = "true" ]; then
+            args+=(--baseline "$RUNNER_TEMP/base-coverage-summary.json" --baseline-label "$BASELINE_LABEL")
+          else
+            args+=(--baseline-missing)
+          fi
+          node "$RUNNER_TEMP/rw-scripts/coverage-ratchet.mjs" "${args[@]}"
