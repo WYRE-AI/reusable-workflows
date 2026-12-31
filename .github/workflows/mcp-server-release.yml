@@ -579,14 +579,14 @@ jobs:
             type=semver,pattern={{major}},value=v${{ needs.release.outputs.version }}
             type=raw,value=latest,enable={{is_default_branch}}
 
-      # GitHub Packages auth for `npm ci` of private @wyre-technology/node-* SDK
-      # deps inside the Docker build. *-mcp Dockerfiles use one of three styles;
-      # we supply all three so this reusable is a drop-in for every repo without
-      # per-repo Dockerfile changes:
-      #   1. `ARG NODE_AUTH_TOKEN` + committed .npmrc referencing it  → build-arg
-      #   2. `ARG GITHUB_TOKEN` + Dockerfile writes its own .npmrc      → build-arg
-      #   3. `RUN --mount=type=secret,id=npmrc`                          → secret-file
-      # Unconsumed build-args / secrets are a harmless Docker warning, never an error.
+      # GitHub Packages auth for `npm ci` with @wyre-technology/node-* SDK
+      # dependencies inside the Docker build. This workflow supplies npm
+      # credentials only through `secret-files` as `npmrc=/tmp/.npmrc`.
+      # Mount the file with `RUN --mount=type=secret,id=npmrc`.
+      # Dockerfiles using `ARG NODE_AUTH_TOKEN` or `ARG GITHUB_TOKEN` receive
+      # no token from this workflow through those args and must migrate to
+      # the secret mount before their workflow pin moves.
+      # BuildKit ignores the secret if the Dockerfile does not mount it.
       # Same npm auth as the release job: GITHUB_TOKEN (this job already has
       # `packages: write` for the ghcr push, which covers registry reads of the
       # public @wyre-technology/* SDKs). Custom App installation tokens are NOT
@@ -594,13 +594,15 @@ jobs:
       # "Permission installation not allowed to Read organization package") —
       # first proven live by ninjaone-mcp v2.0.0's failed image build.
       - name: Prepare npmrc build secret
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           {
             echo "@wyre-ai:registry=https://npm.pkg.github.com"
             # Transition compat: repos may still depend on @wyre-technology/*
             # SDKs until each SDK republishes under @wyre-ai.
             echo "@wyre-technology:registry=https://npm.pkg.github.com"
-            echo "//npm.pkg.github.com/:_authToken=${{ secrets.GITHUB_TOKEN }}"
+            echo "//npm.pkg.github.com/:_authToken=$GITHUB_TOKEN"
             echo "always-auth=true"
           } > /tmp/.npmrc
 
@@ -637,8 +639,6 @@ jobs:
             VERSION=${{ needs.release.outputs.version }}
             COMMIT_SHA=${{ github.sha }}
             BUILD_DATE=${{ github.event.head_commit.timestamp }}
-            NODE_AUTH_TOKEN=${{ secrets.GITHUB_TOKEN }}
-            GITHUB_TOKEN=${{ secrets.GITHUB_TOKEN }}
 
       # Belt-and-suspenders (defense-in-depth, independent of provenance:false
       # above): never trust steps.push.outputs.digest blindly downstream.
