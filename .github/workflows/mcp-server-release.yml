@@ -594,13 +594,15 @@ jobs:
       # "Permission installation not allowed to Read organization package") —
       # first proven live by ninjaone-mcp v2.0.0's failed image build.
       - name: Prepare npmrc build secret
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           {
             echo "@wyre-ai:registry=https://npm.pkg.github.com"
             # Transition compat: repos may still depend on @wyre-technology/*
             # SDKs until each SDK republishes under @wyre-ai.
             echo "@wyre-technology:registry=https://npm.pkg.github.com"
-            echo "//npm.pkg.github.com/:_authToken=${{ secrets.GITHUB_TOKEN }}"
+            echo "//npm.pkg.github.com/:_authToken=$GITHUB_TOKEN"
             echo "always-auth=true"
           } > /tmp/.npmrc
 
@@ -637,8 +639,6 @@ jobs:
             VERSION=${{ needs.release.outputs.version }}
             COMMIT_SHA=${{ github.sha }}
             BUILD_DATE=${{ github.event.head_commit.timestamp }}
-            NODE_AUTH_TOKEN=${{ secrets.GITHUB_TOKEN }}
-            GITHUB_TOKEN=${{ secrets.GITHUB_TOKEN }}
 
       # Belt-and-suspenders (defense-in-depth, independent of provenance:false
       # above): never trust steps.push.outputs.digest blindly downstream.
